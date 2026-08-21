@@ -1,10 +1,11 @@
 import os
-from qgis.PyQt.QtCore import Qt, QSize
+from qgis.PyQt.QtCore import Qt, QSize, QTimer
 from qgis.PyQt.QtWidgets import (
     QDockWidget, QWidget, QVBoxLayout, QHBoxLayout, 
-    QComboBox, QPushButton, QLabel, QCheckBox, QToolButton, QGroupBox
+    QComboBox, QPushButton, QLabel, QCheckBox, QToolButton, QGroupBox,
+    QListWidget, QListWidgetItem, QShortcut
 )
-from qgis.PyQt.QtGui import QColor
+from qgis.PyQt.QtGui import QColor, QKeySequence
 from qgis.gui import QgsMapCanvas, QgsVertexMarker, QgsMapToolPan
 from qgis.core import (
     QgsProject, QgsPointXY, QgsCoordinateTransform, 
@@ -16,14 +17,20 @@ class SapoNavegacaoDock(QDockWidget):
     DockWidget contendo uma segunda tela de mapa (canvas independente) 
     para apoiar a navegação em campo com zoom configurável e suporte a GPS.
     """
-    def __init__(self, iface, parent=None):
+    def __init__(self, iface, parent=None, on_close_callback=None, on_focus_callback=None):
         super().__init__("Navegação GPS - Tela Secundária", parent)
         self.iface = iface
         self.main_canvas = iface.mapCanvas()
+        self.on_close_callback = on_close_callback
+        self.on_focus_callback = on_focus_callback
+
         
         self.follow_gps = True
         self.follow_main_canvas = True
         self.gps_point = None
+
+        # Flag para evitar loops de sincronização entre visores
+        self._updating_extent = False
 
         self.init_ui()
         self.setup_connections()
@@ -35,10 +42,12 @@ class SapoNavegacaoDock(QDockWidget):
         layout = QVBoxLayout(container)
         layout.setContentsMargins(5, 5, 5, 5)
 
-        # Bar de Controles
+        # Barra de Controles
         self.ctrl_box = QGroupBox("Controles do Visor Secundário")
+        self.ctrl_box_title_base = "Controles do Visor Secundário"
         ctrl_layout = QVBoxLayout(self.ctrl_box)
         ctrl_layout.setContentsMargins(5, 5, 5, 5)
+
 
         # Seletor de Camadas Visíveis (Múltipla Seleção)
         layers_group_layout = QVBoxLayout()
@@ -66,7 +75,6 @@ class SapoNavegacaoDock(QDockWidget):
         layers_group_layout.addLayout(lbl_layers_header)
 
         # Lista de Camadas com Checkbox
-        from qgis.PyQt.QtWidgets import QListWidget
         self.list_layers = QListWidget()
         self.list_layers.setMaximumHeight(110)
         self.list_layers.itemChanged.connect(self.on_layer_item_changed)
@@ -123,36 +131,25 @@ class SapoNavegacaoDock(QDockWidget):
 
         layout.addWidget(self.ctrl_box)
 
-        # Canvas Secundário do QGIS
+        # Canvas Secundário do QGIS otimizado para alta performance
         self.canvas = QgsMapCanvas(self)
         self.canvas.setCanvasColor(QColor(240, 240, 240))
+        self.canvas.enableAntiAliasing(True)
+        # Permite renderização assíncrona e em background para não travar a UI
+        if hasattr(self.canvas, 'setParallelRenderingEnabled'):
+            self.canvas.setParallelRenderingEnabled(True)
+        if hasattr(self.canvas, 'setCachingEnabled'):
+            self.canvas.setCachingEnabled(True)
+
         self.canvas.setDestinationCrs(self.main_canvas.mapSettings().destinationCrs())
         layout.addWidget(self.canvas, 1)
-
-        # Configurar Atalhos de Teclado (Focados na janela ativada)
-        from qgis.PyQt.QtWidgets import QShortcut
-        from qgis.PyQt.QtGui import QKeySequence
-
-        self.shortcuts = []
-        for seq, callback in [
-            ("Shift++", self.zoom_in_further),
-            ("Shift+=", self.zoom_in_further),
-            ("Shift+-", self.zoom_out_further),
-            ("Shift+_", self.zoom_out_further),
-            ("F11", self.toggle_fullscreen),
-            ("Esc", self.exit_fullscreen_if_active)
-        ]:
-            sc = QShortcut(QKeySequence(seq), self)
-            sc.setContext(Qt.WidgetWithChildrenShortcut)
-            sc.activated.connect(callback)
-            self.shortcuts.append(sc)
 
         # Habilitar recebimento de Foco no Canvas e no Dock Widget
         self.setFocusPolicy(Qt.StrongFocus)
         self.canvas.setFocusPolicy(Qt.StrongFocus)
         self.canvas.installEventFilter(self)
 
-        # Botão Flutuante discreto para Sair do Fullscreen (visível apenas em Fullscreen)
+        # Botão Flutuante discreto para Sair do Fullscreen
         self.btn_exit_fullscreen_floating = QPushButton("❌ Sair da Tela Cheia (Esc)", self.canvas)
         self.btn_exit_fullscreen_floating.setStyleSheet("""
             QPushButton {
@@ -170,6 +167,23 @@ class SapoNavegacaoDock(QDockWidget):
         self.btn_exit_fullscreen_floating.move(10, 10)
         self.btn_exit_fullscreen_floating.clicked.connect(self.toggle_fullscreen)
         self.btn_exit_fullscreen_floating.hide()
+
+        # Label/Badge Flutuante discreto indicando o Status de Ativação (visível em Fullscreen ou normal)
+        self.lbl_status_floating = QLabel("🟢 ATIVA", self.canvas)
+        self.lbl_status_floating.setStyleSheet("""
+            QLabel {
+                background-color: rgba(46, 164, 79, 220);
+                color: white;
+                border: 1px solid #ffffff;
+                border-radius: 4px;
+                padding: 4px 10px;
+                font-weight: bold;
+                font-size: 11px;
+            }
+        """)
+        self.lbl_status_floating.move(230, 12)
+        self.lbl_status_floating.hide()
+
         
         # Ferramenta de Arrastar com a Mão (Pan)
         self.pan_tool = QgsMapToolPan(self.canvas)
@@ -180,9 +194,7 @@ class SapoNavegacaoDock(QDockWidget):
         self.canvas.extentsChanged.connect(self.on_sec_canvas_user_pan)
         self.canvas.extentsChanged.connect(self.update_scale_label)
 
-        layout.addWidget(self.canvas, 1)
-
-        # Marcador GPS no Canvas Secundário (Círculo Duplo Vermelho/Amarelo de alta visibilidade)
+        # Marcador GPS no Canvas Secundário (Círculo Duplo Vermelho/Amarelo)
         self.gps_marker = QgsVertexMarker(self.canvas)
         self.gps_marker.setColor(QColor(255, 0, 0))
         self.gps_marker.setFillColor(QColor(255, 255, 0))
@@ -205,14 +217,132 @@ class SapoNavegacaoDock(QDockWidget):
         self.populate_layers()
 
     def eventFilter(self, obj, event):
-        """Ativa o foco e traz a janela para frente quando o usuário clica sobre ela com o mouse."""
+        """Ativa o foco quando o usuário clica e intercepta atalhos de teclado para a janela focada."""
         from qgis.PyQt.QtCore import QEvent
+        
         if event.type() == QEvent.MouseButtonPress:
-            self.raise_()
-            self.activateWindow()
-            self.setFocus()
-            self.canvas.setFocus()
+            self.activate_this_window()
+
+        elif event.type() == QEvent.KeyPress:
+            key = event.key()
+            modifiers = event.modifiers()
+
+            # Atalho: F11 (Alternar Tela Cheia)
+            if key == Qt.Key_F11:
+                self.toggle_fullscreen()
+                return True
+            
+            # Atalho: Esc (Sair da Tela Cheia se estiver ativo)
+            elif key == Qt.Key_Escape:
+                if not self.ctrl_box.isVisible():
+                    self.toggle_fullscreen()
+                    return True
+
+            # Atalhos de Zoom In: Shift + '+' ou Shift + '=' ou Tecla Plus do Keypad
+            elif (modifiers & Qt.ShiftModifier and key in (Qt.Key_Plus, Qt.Key_Equal)) or key == Qt.Key_Plus:
+                self.zoom_in_further()
+                return True
+
+            # Atalhos de Zoom Out: Shift + '-' ou Shift + '_' ou Tecla Minus do Keypad
+            elif (modifiers & Qt.ShiftModifier and key in (Qt.Key_Minus, Qt.Key_Underscore)) or key == Qt.Key_Minus:
+                self.zoom_out_further()
+                return True
+
         return super().eventFilter(obj, event)
+
+    def keyPressEvent(self, event):
+        """Suporte direto a eventos de teclado quando o dock widget está focado."""
+        if self.eventFilter(self, event):
+            event.accept()
+        else:
+            super().keyPressEvent(event)
+
+    def activate_this_window(self):
+        """Traz a janela para frente, define o foco ativo nela e notifica o gerenciador do plugin."""
+        self.raise_()
+        self.activateWindow()
+        self.setFocus()
+        self.canvas.setFocus()
+        if self.on_focus_callback:
+            self.on_focus_callback(self)
+
+    def set_active_style(self, active):
+        """Aplica uma borda visível colorida e indicador visual quando a janela é a detentora dos atalhos."""
+        self.is_active_for_shortcuts = active
+        title_name = self.windowTitle()
+        
+        if active:
+            self.ctrl_box.setTitle(f"🟢 ATIVA PARA ATALHOS - {title_name}")
+            self.ctrl_box.setStyleSheet("""
+                QGroupBox {
+                    font-weight: bold;
+                    border: 2px solid #2ea44f;
+                    border-radius: 6px;
+                    margin-top: 6px;
+                    background-color: rgba(46, 164, 79, 10);
+                }
+                QGroupBox::title {
+                    subcontrol-origin: margin;
+                    subcontrol-position: top left;
+                    padding: 2px 6px;
+                    background-color: #2ea44f;
+                    color: white;
+                    border-radius: 3px;
+                }
+            """)
+            self.lbl_status_floating.setText(f"🟢 {title_name} (ATIVA)")
+            self.lbl_status_floating.setStyleSheet("""
+                QLabel {
+                    background-color: rgba(46, 164, 79, 230);
+                    color: white;
+                    border: 1.5px solid #ffffff;
+                    border-radius: 4px;
+                    padding: 4px 10px;
+                    font-weight: bold;
+                    font-size: 11px;
+                }
+            """)
+            self.canvas.setStyleSheet("QgsMapCanvas { border: 2.5px solid #2ea44f; }")
+        else:
+            self.ctrl_box.setTitle(f"⚪ Visor Inativo - {title_name}")
+            self.ctrl_box.setStyleSheet("""
+                QGroupBox {
+                    border: 1px solid #cccccc;
+                    border-radius: 6px;
+                    margin-top: 6px;
+                }
+                QGroupBox::title {
+                    subcontrol-origin: margin;
+                    subcontrol-position: top left;
+                    padding: 2px 6px;
+                    background-color: #e0e0e0;
+                    color: #555555;
+                    border-radius: 3px;
+                }
+            """)
+            self.lbl_status_floating.setText(f"⚪ {title_name} (Inativa)")
+            self.lbl_status_floating.setStyleSheet("""
+                QLabel {
+                    background-color: rgba(100, 100, 100, 200);
+                    color: white;
+                    border: 1px solid #ffffff;
+                    border-radius: 4px;
+                    padding: 4px 10px;
+                    font-weight: bold;
+                    font-size: 11px;
+                }
+            """)
+            self.canvas.setStyleSheet("QgsMapCanvas { border: none; }")
+
+        # Atualizar visibilidade do badge em Tela Cheia
+        if not self.ctrl_box.isVisible():
+            self.lbl_status_floating.show()
+        else:
+            self.lbl_status_floating.hide()
+
+
+
+
 
     def enable_pan_tool(self):
         self.canvas.setMapTool(self.pan_tool)
@@ -220,7 +350,8 @@ class SapoNavegacaoDock(QDockWidget):
     def on_sec_canvas_user_pan(self):
         """Desmarca o acompanhamento automático somente se o usuário clicar e arrastar com o mouse."""
         from qgis.PyQt.QtWidgets import QApplication
-        # Verifica se o mouse está sob o canvas E se algum botão do mouse está sendo pressionado para arrastar
+        if self._updating_extent:
+            return
         if self.canvas.underMouse() and QApplication.mouseButtons() != Qt.NoButton:
             if self.chk_follow_main.isChecked():
                 self.chk_follow_main.setChecked(False)
@@ -233,15 +364,18 @@ class SapoNavegacaoDock(QDockWidget):
         self.lbl_scale.setText(f"<b>Escala Secundária:</b> 1:{scale:,}".replace(",", "."))
 
     def populate_layers(self):
-        """Preenche o QListWidget com todas as camadas do projeto e checkbox para seleção múltipla."""
-        from qgis.PyQt.QtWidgets import QListWidgetItem
-        
+        """
+        Preenche o QListWidget respeitando estritamente a ordem de renderização (Layer Tree)
+        da árvore de camadas do projeto principal.
+        """
         self.list_layers.blockSignals(True)
         self.list_layers.clear()
         
-        # Obter todas as camadas do projeto em ordem
-        for layer in QgsProject.instance().mapLayers().values():
-            if layer.isValid():
+        # Obter todas as camadas na ordem idêntica da árvore do projeto principal (do topo para o fundo)
+        ordered_layers = QgsProject.instance().layerTreeRoot().layerOrder()
+        
+        for layer in ordered_layers:
+            if layer and layer.isValid():
                 item = QListWidgetItem(f"📌 {layer.name()}")
                 item.setData(Qt.UserRole, layer.id())
                 # Por padrão, marca todas as camadas como visíveis
@@ -271,48 +405,53 @@ class SapoNavegacaoDock(QDockWidget):
         self.update_canvas_layers()
 
     def update_canvas_layers(self):
-        """Atualiza o visor secundário exibindo APENAS as camadas marcadas com checkbox."""
-        selected_layers = []
-        
+        """
+        Atualiza o visor secundário exibindo APENAS as camadas marcadas com checkbox,
+        mantendo a ordem exata da árvore do projeto principal (ordem de dominância visual).
+        """
+        selected_layer_ids = set()
         for i in range(self.list_layers.count()):
             item = self.list_layers.item(i)
             if item.checkState() == Qt.Checked:
-                layer_id = item.data(Qt.UserRole)
-                layer = QgsProject.instance().mapLayer(layer_id)
-                if layer:
-                    selected_layers.append(layer)
+                selected_layer_ids.add(item.data(Qt.UserRole))
         
-        # Atualiza o canvas secundário com a lista de camadas marcadas
+        # Filtra a ordem oficial do projeto para manter a mesma ordem de sobreposição (z-order)
+        ordered_project_layers = QgsProject.instance().layerTreeRoot().layerOrder()
+        selected_layers = [l for l in ordered_project_layers if l.id() in selected_layer_ids and l.isValid()]
+        
+        # Atualiza o canvas secundário com a lista de camadas ordenada
         self.canvas.setLayers(selected_layers)
         
-        # Sincronizar CRS e centro do canvas principal para carregar o mapa de fundo corretamente
-        self.canvas.setDestinationCrs(self.main_canvas.mapSettings().destinationCrs())
-        self.canvas.setExtent(self.main_canvas.extent())
-        self.canvas.refresh()
-        self.canvas.setExtent(self.main_canvas.extent())
-        self.canvas.refresh()
+        # Sincronizar CRS e Extent de forma segura sem travamentos
+        self._updating_extent = True
+        try:
+            self.canvas.setDestinationCrs(self.main_canvas.mapSettings().destinationCrs())
+            self.canvas.setExtent(self.main_canvas.extent())
+            self.canvas.refresh()
+        finally:
+            self._updating_extent = False
 
     def setup_connections(self):
         """Conecta eventos do mapa principal e do projeto ao visor secundário."""
         self.main_canvas.extentsChanged.connect(self.on_main_canvas_extents_changed)
         self.main_canvas.destinationCrsChanged.connect(self.on_crs_changed)
+        
+        # Sincronizar criação ou remoção de camadas no projeto QGIS
         QgsProject.instance().layersAdded.connect(self.populate_layers)
         QgsProject.instance().layersRemoved.connect(self.populate_layers)
         
         # Conectar ao dispositivo/detector de GPS do QGIS
         self.connect_gps()
 
-        # Timer de polling contínuo (fallback de 500ms) para verificar atualizações de posição GPS
-        from qgis.PyQt.QtCore import QTimer
+        # Timer de polling suave (1000ms) com verificação de alteração de posição
         self.gps_timer = QTimer(self)
-        self.gps_timer.setInterval(500)
+        self.gps_timer.setInterval(1000)
         self.gps_timer.timeout.connect(self.poll_gps_position)
         self.gps_timer.start()
 
     def poll_gps_position(self):
-        """Consulta periodicamente a posição do GPS do QGIS para atualizar a tela secundária."""
+        """Consulta periodicamente a posição do GPS do QGIS sem forçar refresh se não houver mudança."""
         try:
-            # Opção A: Obter via conexão GPS do QGIS (iface)
             gps_conn = None
             if hasattr(self.iface, 'gpsConnection'):
                 gps_conn = self.iface.gpsConnection()
@@ -330,19 +469,18 @@ class SapoNavegacaoDock(QDockWidget):
         except Exception:
             pass
 
-        # Opção B (Fallback): Se o QGIS estiver mostrando a posição na tela principal, 
-        # sincronizar a posição do marcador GPS usando o centro da tela principal quando a opção de seguir estiver ativada
+        # Fallback: se o usuário optou por seguir a tela principal
         try:
             if self.follow_main_canvas or self.follow_gps:
                 main_center = self.main_canvas.center()
                 if main_center:
-                    self.update_gps_position(main_center)
+                    self.update_gps_position(main_center, force_refresh=True)
         except Exception:
             pass
 
+
     def connect_gps(self):
         """Conecta com a conexão GPS ativa no QGIS."""
-        # 1. Tentar conectar ao GPS Connection do iface
         try:
             if hasattr(self.iface, 'gpsConnection'):
                 gps_conn = self.iface.gpsConnection()
@@ -352,7 +490,6 @@ class SapoNavegacaoDock(QDockWidget):
         except Exception:
             pass
 
-        # 2. Tentar conectar via QgsApplication.gpsConnectionRegistry()
         try:
             from qgis.core import QgsApplication
             registry = QgsApplication.gpsConnectionRegistry()
@@ -383,10 +520,16 @@ class SapoNavegacaoDock(QDockWidget):
         self.canvas.refresh()
 
     def on_main_canvas_extents_changed(self):
+        if self._updating_extent:
+            return
         if self.follow_main_canvas and not self.follow_gps:
-            center = self.main_canvas.center()
-            self.canvas.setCenter(center)
-            self.canvas.refresh()
+            self._updating_extent = True
+            try:
+                center = self.main_canvas.center()
+                self.canvas.setCenter(center)
+                self.canvas.refresh()
+            finally:
+                self._updating_extent = False
 
     def on_toggle_follow_main(self, state):
         self.follow_main_canvas = (state == Qt.Checked)
@@ -409,30 +552,37 @@ class SapoNavegacaoDock(QDockWidget):
 
     def match_main_scale(self):
         """Igualar escala do visor secundário ao visor principal."""
-        self.canvas.zoomScale(self.main_canvas.scale())
-        self.canvas.setCenter(self.main_canvas.center())
-        self.canvas.refresh()
+        self._updating_extent = True
+        try:
+            self.canvas.zoomScale(self.main_canvas.scale())
+            self.canvas.setCenter(self.main_canvas.center())
+            self.canvas.refresh()
+        finally:
+            self._updating_extent = False
 
     def toggle_fullscreen(self):
         """Alterna o modo Tela Cheia (Fullscreen) escondendo os controles do mapa."""
         if self.ctrl_box.isVisible():
             self.ctrl_box.hide()
             self.btn_exit_fullscreen_floating.show()
+            self.lbl_status_floating.show()
             self.btn_fullscreen.setText("❌ Sair da Tela Cheia")
         else:
             self.ctrl_box.show()
             self.btn_exit_fullscreen_floating.hide()
+            self.lbl_status_floating.hide()
             self.btn_fullscreen.setText("🖥️ Tela Cheia")
 
         self.canvas.updateGeometry()
         self.canvas.refresh()
+
 
     def exit_fullscreen_if_active(self):
         """Sair do modo Tela Cheia ao pressionar Esc se estiver oculto."""
         if not self.ctrl_box.isVisible():
             self.toggle_fullscreen()
 
-    def update_gps_position(self, point_xy):
+    def update_gps_position(self, point_xy, force_refresh=True):
         """Atualiza a posição do ponto GPS no canvas secundário."""
         self.gps_point = point_xy
         self.gps_marker.setCenter(point_xy)
@@ -443,7 +593,9 @@ class SapoNavegacaoDock(QDockWidget):
         if self.follow_gps:
             self.canvas.setCenter(point_xy)
 
-        self.canvas.refresh()
+        if force_refresh:
+            self.canvas.refresh()
+
 
     def on_gps_state_changed(self, gps_info):
         """Callback recebido das atualizações de GPS nativas do QGIS."""
@@ -465,3 +617,24 @@ class SapoNavegacaoDock(QDockWidget):
                 self.update_gps_position(pt_map)
         except Exception:
             pass
+
+    def cleanup(self):
+        """Para timers, desconecta sinais e liberta recursos da memória."""
+        if hasattr(self, 'gps_timer') and self.gps_timer:
+            self.gps_timer.stop()
+        
+        try:
+            self.main_canvas.extentsChanged.disconnect(self.on_main_canvas_extents_changed)
+            self.main_canvas.destinationCrsChanged.disconnect(self.on_crs_changed)
+            QgsProject.instance().layersAdded.disconnect(self.populate_layers)
+            QgsProject.instance().layersRemoved.disconnect(self.populate_layers)
+        except Exception:
+            pass
+
+    def closeEvent(self, event):
+        """Trata o fechamento do Dock para garantir limpeza completa de memória e notificar o plugin."""
+        self.cleanup()
+        if self.on_close_callback:
+            self.on_close_callback(self)
+        event.accept()
+
