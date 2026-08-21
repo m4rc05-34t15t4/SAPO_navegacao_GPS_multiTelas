@@ -1,0 +1,10 @@
+[general]
+name=SAPO - Navegação GPS Multimapas
+qgisMinimumVersion=3.24
+version=1.0
+author=Marcos Batista Sgt Topo /13
+email=mbsj2007@hotmail.com
+description=Navegação em multimapas com tela secundária e acompanhamento GPS no QGIS.
+about=Plugin com visualizador de mapa secundário acoplável, seleção independente de camadas/zoom e sincronização de posição GPS.
+icon=sapo_mapa.png
+category=Navegação
